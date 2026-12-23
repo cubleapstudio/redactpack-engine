@@ -1,0 +1,17 @@
+{
+  "name": "redactpack-engine",
+  "version": "1.0.0",
+  "description": "Auditable client-side PDF processing engine powering RedactPack (zero network calls).",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^5.4.624"
+  },
+  "devDependencies": {
+    "vitest": "^3.2.4"
+  }
+}

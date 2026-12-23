@@ -304,13 +304,16 @@ export async function exportRedactedPdf(
         );
       });
       const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+      // Explicitly release canvas backing memory (important for iOS Safari limits)
+      canvas.width = 0;
+      canvas.height = 0;
       const embedded = await outDoc.embedPng(pngBytes);
       const outPage = outDoc.addPage([ptWidth, ptHeight]);
       outPage.drawImage(embedded, { x: 0, y: 0, width: ptWidth, height: ptHeight });
     }
 
     scrubMetadata(outDoc);
-    return outDoc.save();
+    return outDoc.save({ updateMetadata: false });
   } finally {
     for (const doc of pdfCache.values()) {
       await doc.destroy();

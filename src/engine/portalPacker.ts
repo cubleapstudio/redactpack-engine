@@ -94,8 +94,13 @@ async function renderPageToJpegBytes(
     );
   });
 
+  // Explicitly release canvas backing memory (important for iOS Safari limits)
+  const jpeg = new Uint8Array(await jpegBlob.arrayBuffer());
+  canvas.width = 0;
+  canvas.height = 0;
+
   return {
-    jpeg: new Uint8Array(await jpegBlob.arrayBuffer()),
+    jpeg,
     ptWidth,
     ptHeight,
   };
@@ -122,7 +127,7 @@ async function buildRasterPdf(
     page.drawImage(img, { x: 0, y: 0, width: ptWidth, height: ptHeight });
   }
   scrubMetadata(doc);
-  return doc.save();
+  return doc.save({ updateMetadata: false });
 }
 
 /**

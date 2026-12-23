@@ -1,5 +1,7 @@
 # RedactPack Engine (Public Audit Repository)
 
+[![Engine Security & Privacy Tests](https://github.com/cubleapstudio/redactpack-engine/actions/workflows/test.yml/badge.svg)](https://github.com/cubleapstudio/redactpack-engine/actions/workflows/test.yml)
+
 The pure TypeScript, client-side PDF processing engine powering **[RedactPack](https://redactpack.cubleap-studio.workers.dev/)** by **CubLeap Studio**.
 
 This repository is intentionally public so anyone—users, security reviewers, and AI agents—can inspect the exact code that touches your PDFs and verify that **zero file bytes are ever uploaded**.
