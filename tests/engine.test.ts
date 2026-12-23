@@ -163,6 +163,26 @@ describe('PII Detection — Multi-Span Stitching & Validation', () => {
     expect(boxes[0].label).toBe('Aadhaar');
   });
 
+  it('produces zero matches across ALL 6 presets on a non-Luhn 16-digit invoice ref', () => {
+    const lines = groupSpansIntoLines([
+      {
+        str: 'Invoice Ref (non-card, should not match Luhn): 9999 8888 7777 6666',
+        x: 40,
+        y: 100,
+        width: 360,
+        height: 12,
+      },
+    ]);
+
+    const allPresets = REDACTION_PRESETS.map((p) => ({
+      label: p.label,
+      regex: new RegExp(p.regex.source, p.regex.flags),
+      validate: p.validate,
+    }));
+    const boxes = findPiiBoxesInLines(lines, 600, 800, 'pg_1', allPresets);
+    expect(boxes).toHaveLength(0);
+  });
+
   it('merges overlapping or nearly touching boxes on the same line', () => {
     const merged = mergeAdjacentBoxes([
       { id: '1', pageId: 'pg_1', x: 0.2, y: 0.3, width: 0.1, height: 0.02, label: 'Credit Card', source: 'auto' },

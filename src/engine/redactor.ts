@@ -72,9 +72,9 @@ export const REDACTION_PRESETS: RedactionPreset[] = [
     id: 'phone',
     label: 'Phone',
     regex: /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]?\d{3,4}[\s.-]?\d{4}/g,
-    validate: (m) => {
+    validate: (m, lineText, start, end) => {
       const len = countDigits(m);
-      return len >= 10 && len <= 15;
+      return len >= 10 && len <= 15 && !hasAdjacentDigit(lineText, start, end);
     },
   },
   {
@@ -98,7 +98,7 @@ export const REDACTION_PRESETS: RedactionPreset[] = [
   {
     id: 'aadhaar',
     label: 'Aadhaar',
-    regex: /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g,
+    regex: /\b[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b/g,
     validate: (m, lineText, start, end) =>
       countDigits(m) === 12 && !hasAdjacentDigit(lineText, start, end),
   },
@@ -331,10 +331,11 @@ export function findPiiBoxesInLines(
         const boxW = (maxX - minX) / safeW;
         const boxY = minY / safeH;
         const boxH = (maxY - minY) / safeH;
-        const padX = 0.008;
+        const padLeft = 0.005;
+        const padRight = 0.008;
 
-        const x = Math.max(0, Math.min(1, boxX - padX));
-        const right = Math.min(1, boxX + boxW + padX);
+        const x = Math.max(0, Math.min(1, boxX - padLeft));
+        const right = Math.min(1, boxX + boxW + padRight);
 
         boxes.push({
           id: `red_${crypto.randomUUID()}`,
