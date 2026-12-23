@@ -83,7 +83,6 @@ export async function buildPdfFromPages(
 
   if (options.scrub !== false) {
     scrubMetadata(outDoc);
-    return outDoc.save({ updateMetadata: false });
   }
 
   return outDoc.save();

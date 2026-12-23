@@ -127,7 +127,7 @@ async function buildRasterPdf(
     page.drawImage(img, { x: 0, y: 0, width: ptWidth, height: ptHeight });
   }
   scrubMetadata(doc);
-  return doc.save({ updateMetadata: false });
+  return doc.save();
 }
 
 /**

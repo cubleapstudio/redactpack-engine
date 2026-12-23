@@ -313,7 +313,7 @@ export async function exportRedactedPdf(
     }
 
     scrubMetadata(outDoc);
-    return outDoc.save({ updateMetadata: false });
+    return outDoc.save();
   } finally {
     for (const doc of pdfCache.values()) {
       await doc.destroy();

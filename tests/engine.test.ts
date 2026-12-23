@@ -53,7 +53,7 @@ describe('scrubMetadata()', () => {
     doc.setModificationDate(new Date('2026-06-16T12:00:00Z'));
 
     scrubMetadata(doc);
-    const saved = await doc.save({ updateMetadata: false });
+    const saved = await doc.save();
 
     const reloaded = await PDFDocument.load(saved, { updateMetadata: false });
     expect(reloaded.getTitle() ?? '').toBe('');
