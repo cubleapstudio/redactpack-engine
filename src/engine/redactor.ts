@@ -27,7 +27,14 @@ export interface RedactionPreset {
   id: RedactionPresetId;
   label: string;
   regex: RegExp;
-  validate?: (match: string) => boolean;
+  validate?: (match: string, lineText?: string, start?: number, end?: number) => boolean;
+}
+
+function hasAdjacentDigit(lineText: string | undefined, start: number | undefined, end: number | undefined): boolean {
+  if (lineText === undefined || start === undefined || end === undefined) return false;
+  const before = lineText.slice(0, start).replace(/[\s-]+$/, '');
+  const after = lineText.slice(end).replace(/^[\s-]+/, '');
+  return /\d$/.test(before) || /^\d/.test(after);
 }
 
 /**
@@ -74,12 +81,14 @@ export const REDACTION_PRESETS: RedactionPreset[] = [
     id: 'ssn',
     label: 'SSN',
     regex: /\b\d{3}[\s-]\d{2}[\s-]\d{4}\b/g,
+    validate: (_m, lineText, start, end) => !hasAdjacentDigit(lineText, start, end),
   },
   {
     id: 'credit_card',
     label: 'Credit Card',
     regex: /\b(?:\d[ -]*?){13,19}\b/g,
-    validate: isValidLuhn,
+    validate: (m, lineText, start, end) =>
+      isValidLuhn(m) && !hasAdjacentDigit(lineText, start, end),
   },
   {
     id: 'pan',
@@ -90,7 +99,8 @@ export const REDACTION_PRESETS: RedactionPreset[] = [
     id: 'aadhaar',
     label: 'Aadhaar',
     regex: /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g,
-    validate: (m) => countDigits(m) === 12,
+    validate: (m, lineText, start, end) =>
+      countDigits(m) === 12 && !hasAdjacentDigit(lineText, start, end),
   },
 ];
 
@@ -193,12 +203,78 @@ export function groupSpansIntoLines(spans: PositionedTextSpan[]): StitchedLine[]
 interface ActivePattern {
   label: string;
   regex: RegExp;
-  validate?: (match: string) => boolean;
+  validate?: (match: string, lineText?: string, start?: number, end?: number) => boolean;
+}
+
+/**
+ * Estimates relative glyph width for proportional fonts (Helvetica/Arial)
+ * so slicing a value out of a longer "Label: value" PDF span does not clip
+ * leading or trailing characters.
+ */
+function charWidthWeight(ch: string): number {
+  if (ch === ' ') return 0.45;
+  if (/[iljt.,:;'|!()[\]-]/.test(ch)) return 0.48;
+  if (/[MW@%#]/.test(ch)) return 1.35;
+  if (/[A-Z]/.test(ch)) return 1.15;
+  if (/[0-9]/.test(ch)) return 1.0;
+  return 0.9;
+}
+
+function weightedFraction(str: string, index: number): number {
+  if (index <= 0) return 0;
+  if (index >= str.length) return 1;
+  let total = 0;
+  let prefix = 0;
+  for (let i = 0; i < str.length; i++) {
+    const w = charWidthWeight(str[i]);
+    total += w;
+    if (i < index) prefix += w;
+  }
+  return total > 0 ? prefix / total : index / Math.max(1, str.length);
+}
+
+/**
+ * Merges overlapping or nearly touching redaction boxes on the same line so
+ * multi-group numbers (like credit cards) render as one clean solid bar.
+ */
+export function mergeAdjacentBoxes(boxes: RedactionBox[]): RedactionBox[] {
+  if (boxes.length <= 1) return boxes;
+  const sorted = [...boxes].sort((a, b) => {
+    if (a.pageId !== b.pageId) return a.pageId.localeCompare(b.pageId);
+    if (Math.abs(a.y - b.y) > 0.008) return a.y - b.y;
+    return a.x - b.x;
+  });
+
+  const merged: RedactionBox[] = [];
+  for (const box of sorted) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.pageId === box.pageId) {
+      const yOverlap =
+        Math.min(prev.y + prev.height, box.y + box.height) - Math.max(prev.y, box.y);
+      const minH = Math.min(prev.height, box.height);
+      const xGap = box.x - (prev.x + prev.width);
+      if (yOverlap >= minH * 0.5 && xGap <= 0.015) {
+        const right = Math.max(prev.x + prev.width, box.x + box.width);
+        const bottom = Math.max(prev.y + prev.height, box.y + box.height);
+        prev.x = Math.min(prev.x, box.x);
+        prev.y = Math.min(prev.y, box.y);
+        prev.width = right - prev.x;
+        prev.height = bottom - prev.y;
+        if (!prev.label.includes(box.label)) {
+          prev.label = `${prev.label}, ${box.label}`;
+        }
+        continue;
+      }
+    }
+    merged.push({ ...box });
+  }
+  return merged;
 }
 
 /**
  * Matches patterns across stitched visual lines and returns normalized (0..1)
- * bounding boxes computed as the union of all overlapping text fragments.
+ * bounding boxes computed as the union of all overlapping text fragments,
+ * with proportional-font weighting and generous edge bleed so no characters leak.
  */
 export function findPiiBoxesInLines(
   lines: StitchedLine[],
@@ -218,10 +294,12 @@ export function findPiiBoxesInLines(
       while ((match = pattern.regex.exec(line.text)) !== null) {
         const matchText = match[0];
         if (!matchText) break;
-        if (pattern.validate && !pattern.validate(matchText)) continue;
-
         const matchStart = match.index;
         const matchEnd = matchStart + matchText.length;
+
+        if (pattern.validate && !pattern.validate(matchText, line.text, matchStart, matchEnd)) {
+          continue;
+        }
 
         let minX = Infinity;
         let maxX = -Infinity;
@@ -233,14 +311,13 @@ export function findPiiBoxesInLines(
           const overlapEnd = Math.min(matchEnd, seg.end);
           if (overlapStart >= overlapEnd) continue;
 
-          const segLen = Math.max(1, seg.span.str.length);
-          const localStart = (overlapStart - seg.start) / segLen;
-          const localEnd = (overlapEnd - seg.start) / segLen;
+          const localStart = weightedFraction(seg.span.str, overlapStart - seg.start);
+          const localEnd = weightedFraction(seg.span.str, overlapEnd - seg.start);
 
           const x1 = seg.span.x + seg.span.width * localStart;
           const x2 = seg.span.x + seg.span.width * localEnd;
-          const y1 = seg.span.y - seg.span.height * 1.05;
-          const y2 = seg.span.y + seg.span.height * 0.2;
+          const y1 = seg.span.y - seg.span.height * 1.12;
+          const y2 = seg.span.y + seg.span.height * 0.28;
 
           minX = Math.min(minX, x1);
           maxX = Math.max(maxX, x2);
@@ -254,14 +331,18 @@ export function findPiiBoxesInLines(
         const boxW = (maxX - minX) / safeW;
         const boxY = minY / safeH;
         const boxH = (maxY - minY) / safeH;
+        const padX = 0.008;
+
+        const x = Math.max(0, Math.min(1, boxX - padX));
+        const right = Math.min(1, boxX + boxW + padX);
 
         boxes.push({
           id: `red_${crypto.randomUUID()}`,
           pageId,
-          x: Math.max(0, Math.min(1, boxX - 0.004)),
+          x,
           y: Math.max(0, Math.min(1, boxY)),
-          width: Math.max(0.015, Math.min(1, boxW + 0.008)),
-          height: Math.max(0.012, Math.min(1, boxH)),
+          width: Math.max(0.015, right - x),
+          height: Math.max(0.014, Math.min(1, boxH)),
           label: pattern.label,
           source: 'auto',
         });
@@ -269,7 +350,7 @@ export function findPiiBoxesInLines(
     }
   }
 
-  return boxes;
+  return mergeAdjacentBoxes(boxes);
 }
 
 /**

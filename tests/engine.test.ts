@@ -14,6 +14,7 @@ import {
   findPiiBoxesInLines,
   groupSpansIntoLines,
   isValidLuhn,
+  mergeAdjacentBoxes,
   REDACTION_PRESETS,
 } from '../src/engine/redactor';
 
@@ -148,5 +149,26 @@ describe('PII Detection — Multi-Span Stitching & Validation', () => {
     const boxes = findPiiBoxesInLines(lines, 600, 800, 'pg_1', [byId('phone')]);
     expect(boxes).toHaveLength(1);
     expect(boxes[0].label).toBe('Phone');
+  });
+
+  it('does NOT match Aadhaar inside 16-digit card or invoice numbers', () => {
+    const lines = groupSpansIntoLines([
+      { str: 'Invoice Ref: 9999 8888 7777 6666', x: 40, y: 100, width: 220, height: 12 },
+      { str: 'Card: 4111 1111 1111 1111', x: 40, y: 130, width: 180, height: 12 },
+      { str: 'Aadhaar: 2345 6789 0123', x: 40, y: 160, width: 150, height: 12 },
+    ]);
+
+    const boxes = findPiiBoxesInLines(lines, 600, 800, 'pg_1', [byId('aadhaar')]);
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0].label).toBe('Aadhaar');
+  });
+
+  it('merges overlapping or nearly touching boxes on the same line', () => {
+    const merged = mergeAdjacentBoxes([
+      { id: '1', pageId: 'pg_1', x: 0.2, y: 0.3, width: 0.1, height: 0.02, label: 'Credit Card', source: 'auto' },
+      { id: '2', pageId: 'pg_1', x: 0.31, y: 0.301, width: 0.1, height: 0.02, label: 'Credit Card', source: 'auto' },
+    ]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].width).toBeCloseTo(0.21, 2);
   });
 });
