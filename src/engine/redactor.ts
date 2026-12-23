@@ -23,11 +23,39 @@ export interface RedactionBox {
   source: 'auto' | 'manual';
 }
 
-export const REDACTION_PRESETS: Array<{
+export interface RedactionPreset {
   id: RedactionPresetId;
   label: string;
   regex: RegExp;
-}> = [
+  validate?: (match: string) => boolean;
+}
+
+/**
+ * Standard Luhn checksum validator to cut false positives on random digit runs
+ * (like order/invoice IDs) while catching real Visa/Mastercard/Amex/RuPay numbers.
+ */
+export function isValidLuhn(input: string): boolean {
+  const digits = input.replace(/\D/g, '');
+  if (digits.length < 13 || digits.length > 19) return false;
+  let sum = 0;
+  let doubleNext = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let digit = Number(digits[i]);
+    if (doubleNext) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    doubleNext = !doubleNext;
+  }
+  return sum % 10 === 0;
+}
+
+function countDigits(input: string): number {
+  return input.replace(/\D/g, '').length;
+}
+
+export const REDACTION_PRESETS: RedactionPreset[] = [
   {
     id: 'email',
     label: 'Email',
@@ -36,29 +64,56 @@ export const REDACTION_PRESETS: Array<{
   {
     id: 'phone',
     label: 'Phone',
-    regex: /(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,4}\)?[\s.-]?)?\d{3,4}[\s.-]?\d{4}/g,
+    regex: /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]?\d{3,4}[\s.-]?\d{4}/g,
+    validate: (m) => {
+      const len = countDigits(m);
+      return len >= 10 && len <= 15;
+    },
   },
   {
     id: 'ssn',
     label: 'SSN',
-    regex: /\b\d{3}-\d{2}-\d{4}\b/g,
+    regex: /\b\d{3}[\s-]\d{2}[\s-]\d{4}\b/g,
   },
   {
     id: 'credit_card',
     label: 'Credit Card',
-    regex: /\b(?:\d[ -]*?){13,16}\b/g,
+    regex: /\b(?:\d[ -]*?){13,19}\b/g,
+    validate: isValidLuhn,
   },
   {
     id: 'pan',
     label: 'PAN',
-    regex: /\b[A-Z]{5}[0-9]{4}[A-Z]\b/g,
+    regex: /\b[A-Z]{5}[0-9]{4}[A-Z]\b/gi,
   },
   {
     id: 'aadhaar',
     label: 'Aadhaar',
-    regex: /\b\d{4}\s?\d{4}\s?\d{4}\b/g,
+    regex: /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g,
+    validate: (m) => countDigits(m) === 12,
   },
 ];
+
+export interface PositionedTextSpan {
+  str: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface LineSegment {
+  span: PositionedTextSpan;
+  start: number;
+  end: number;
+}
+
+export interface StitchedLine {
+  text: string;
+  baselineY: number;
+  fontHeight: number;
+  segments: LineSegment[];
+}
 
 interface TextItemLike {
   str: string;
@@ -72,8 +127,155 @@ function escapeRegExp(text: string): string {
 }
 
 /**
- * Scans PDF pages with pdfjs-dist `getTextContent()` and returns normalized
- * bounding boxes for matches of selected PII presets and custom keywords.
+ * Groups positioned PDF text spans that share the same visual baseline, sorts
+ * them left-to-right, and stitches them into a single line string with exact
+ * character-offset mappings back to each fragment's bounding box.
+ *
+ * This fixes missed detections when PDF generators split values like
+ * Aadhaar ("2345" | "6789" | "0123"), SSN ("123" | "-" | "45" | "-" | "6789"),
+ * or emails ("alex" | "@" | "example.com") across multiple TextItem spans.
+ */
+export function groupSpansIntoLines(spans: PositionedTextSpan[]): StitchedLine[] {
+  const nonEmpty = spans.filter((s) => s.str.length > 0);
+  if (nonEmpty.length === 0) return [];
+
+  // Sort roughly top-to-bottom, then left-to-right
+  const sorted = [...nonEmpty].sort((a, b) => {
+    const dy = a.y - b.y;
+    if (Math.abs(dy) > Math.max(a.height, b.height) * 0.45) return dy;
+    return a.x - b.x;
+  });
+
+  const rows: PositionedTextSpan[][] = [];
+  for (const span of sorted) {
+    const lastRow = rows[rows.length - 1];
+    if (!lastRow) {
+      rows.push([span]);
+      continue;
+    }
+    const avgY = lastRow.reduce((acc, s) => acc + s.y, 0) / lastRow.length;
+    const avgH = lastRow.reduce((acc, s) => acc + s.height, 0) / lastRow.length;
+    if (Math.abs(span.y - avgY) <= Math.max(4, avgH * 0.45)) {
+      lastRow.push(span);
+    } else {
+      rows.push([span]);
+    }
+  }
+
+  return rows.map((row) => {
+    row.sort((a, b) => a.x - b.x);
+    let text = '';
+    const segments: LineSegment[] = [];
+    const avgH = row.reduce((acc, s) => acc + s.height, 0) / row.length;
+    const avgY = row.reduce((acc, s) => acc + s.y, 0) / row.length;
+
+    for (let i = 0; i < row.length; i++) {
+      const span = row[i];
+      if (i > 0) {
+        const prev = row[i - 1];
+        const gap = span.x - (prev.x + prev.width);
+        const endsWithSpace = /\s$/.test(text);
+        const startsWithSpace = /^\s/.test(span.str);
+        // Insert a separator space only when there's a visible gap between fragments
+        if (!endsWithSpace && !startsWithSpace && gap > avgH * 0.16) {
+          text += ' ';
+        }
+      }
+      const start = text.length;
+      text += span.str;
+      segments.push({ span, start, end: text.length });
+    }
+
+    return { text, baselineY: avgY, fontHeight: avgH, segments };
+  });
+}
+
+interface ActivePattern {
+  label: string;
+  regex: RegExp;
+  validate?: (match: string) => boolean;
+}
+
+/**
+ * Matches patterns across stitched visual lines and returns normalized (0..1)
+ * bounding boxes computed as the union of all overlapping text fragments.
+ */
+export function findPiiBoxesInLines(
+  lines: StitchedLine[],
+  viewportWidth: number,
+  viewportHeight: number,
+  pageId: string,
+  patterns: ActivePattern[],
+): RedactionBox[] {
+  const boxes: RedactionBox[] = [];
+  const safeW = Math.max(1, viewportWidth);
+  const safeH = Math.max(1, viewportHeight);
+
+  for (const line of lines) {
+    for (const pattern of patterns) {
+      pattern.regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pattern.regex.exec(line.text)) !== null) {
+        const matchText = match[0];
+        if (!matchText) break;
+        if (pattern.validate && !pattern.validate(matchText)) continue;
+
+        const matchStart = match.index;
+        const matchEnd = matchStart + matchText.length;
+
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+
+        for (const seg of line.segments) {
+          const overlapStart = Math.max(matchStart, seg.start);
+          const overlapEnd = Math.min(matchEnd, seg.end);
+          if (overlapStart >= overlapEnd) continue;
+
+          const segLen = Math.max(1, seg.span.str.length);
+          const localStart = (overlapStart - seg.start) / segLen;
+          const localEnd = (overlapEnd - seg.start) / segLen;
+
+          const x1 = seg.span.x + seg.span.width * localStart;
+          const x2 = seg.span.x + seg.span.width * localEnd;
+          const y1 = seg.span.y - seg.span.height * 1.05;
+          const y2 = seg.span.y + seg.span.height * 0.2;
+
+          minX = Math.min(minX, x1);
+          maxX = Math.max(maxX, x2);
+          minY = Math.min(minY, y1);
+          maxY = Math.max(maxY, y2);
+        }
+
+        if (!Number.isFinite(minX)) continue;
+
+        const boxX = minX / safeW;
+        const boxW = (maxX - minX) / safeW;
+        const boxY = minY / safeH;
+        const boxH = (maxY - minY) / safeH;
+
+        boxes.push({
+          id: `red_${crypto.randomUUID()}`,
+          pageId,
+          x: Math.max(0, Math.min(1, boxX - 0.004)),
+          y: Math.max(0, Math.min(1, boxY)),
+          width: Math.max(0.015, Math.min(1, boxW + 0.008)),
+          height: Math.max(0.012, Math.min(1, boxH)),
+          label: pattern.label,
+          source: 'auto',
+        });
+      }
+    }
+  }
+
+  return boxes;
+}
+
+/**
+ * Scans PDF pages with pdfjs-dist `getTextContent()`, stitches fragmented
+ * spans on the same baseline, and returns normalized bounding boxes for
+ * selected PII presets and custom keywords.
  */
 export async function detectPiiBoxes(
   sources: Map<string, SourceFile>,
@@ -82,13 +284,14 @@ export async function detectPiiBoxes(
   customWords: string[],
 ): Promise<RedactionBox[]> {
   const pdfjs = ensurePdfWorker();
-  const activePatterns: Array<{ label: string; regex: RegExp }> = [];
+  const activePatterns: ActivePattern[] = [];
 
   for (const preset of REDACTION_PRESETS) {
     if (enabledPresets.includes(preset.id)) {
       activePatterns.push({
         label: preset.label,
         regex: new RegExp(preset.regex.source, preset.regex.flags),
+        validate: preset.validate,
       });
     }
   }
@@ -126,44 +329,32 @@ export async function detectPiiBoxes(
       const viewport = page.getViewport({ scale: 1, rotation: pageItem.rotation });
       const textContent = await page.getTextContent();
 
+      const spans: PositionedTextSpan[] = [];
       for (const rawItem of textContent.items) {
         const item = rawItem as Partial<TextItemLike>;
         if (!item.str || !item.transform) continue;
-        const text = item.str;
-
-        for (const pattern of activePatterns) {
-          pattern.regex.lastIndex = 0;
-          let match: RegExpExecArray | null;
-          while ((match = pattern.regex.exec(text)) !== null) {
-            const matchText = match[0];
-            if (!matchText) break;
-
-            // Transform PDF text coordinates into viewport pixel space (scale=1)
-            const tx = pdfjs.Util.transform(viewport.transform, item.transform);
-            const fontHeight = Math.max(8, Math.hypot(tx[2], tx[3]) || item.height || 12);
-            const totalWidth = Math.max(1, item.width || text.length * (fontHeight * 0.5));
-
-            const startRatio = match.index / Math.max(1, text.length);
-            const lenRatio = matchText.length / Math.max(1, text.length);
-
-            const boxX = (tx[4] + totalWidth * startRatio) / viewport.width;
-            const boxW = (totalWidth * lenRatio) / viewport.width;
-            const boxH = (fontHeight * 1.25) / viewport.height;
-            const boxY = (tx[5] - fontHeight * 1.05) / viewport.height;
-
-            boxes.push({
-              id: `red_${crypto.randomUUID()}`,
-              pageId: pageItem.id,
-              x: Math.max(0, Math.min(1, boxX - 0.004)),
-              y: Math.max(0, Math.min(1, boxY)),
-              width: Math.max(0.015, Math.min(1, boxW + 0.008)),
-              height: Math.max(0.012, Math.min(1, boxH)),
-              label: pattern.label,
-              source: 'auto',
-            });
-          }
-        }
+        const tx = pdfjs.Util.transform(viewport.transform, item.transform);
+        const fontHeight = Math.max(8, Math.hypot(tx[2], tx[3]) || item.height || 12);
+        const width = Math.max(1, item.width || item.str.length * (fontHeight * 0.5));
+        spans.push({
+          str: item.str,
+          x: tx[4],
+          y: tx[5],
+          width,
+          height: fontHeight,
+        });
       }
+
+      const lines = groupSpansIntoLines(spans);
+      boxes.push(
+        ...findPiiBoxesInLines(
+          lines,
+          viewport.width,
+          viewport.height,
+          pageItem.id,
+          activePatterns,
+        ),
+      );
     }
     return boxes;
   } finally {
